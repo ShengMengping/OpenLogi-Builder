@@ -1,0 +1,119 @@
+name: OpenLogi Windows x64
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Upstream full 40-character SHA (blank = latest PR #2230 HEAD)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 240
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve upstream PR head or exact revision
+        env:
+          REVISION: ${{ inputs.commit }}
+        run: |
+          $ref = 'refs/pull/2230/head'
+          if ($env:REVISION) {
+            if ($env:REVISION -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full commit SHA' }
+            $ref = $env:REVISION
+          }
+          git init -q src
+          git -C src remote add origin https://github.com/AprilNEA/OpenLogi.git
+          git -C src fetch --depth=1 origin $ref
+          if ($LASTEXITCODE) { throw 'Cannot fetch upstream revision' }
+          git -C src checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'Checkout failed' }
+          $sha = git -C src rev-parse HEAD
+          if ($env:REVISION -and $sha -ne $ref) { throw 'Wrong commit' }
+          "SOURCE_SHA=$sha" >> $env:GITHUB_ENV
+          "Source: https://github.com/AprilNEA/OpenLogi/commit/$sha" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Configure stable Rust and Visual Studio x64 MSVC
+        working-directory: src
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x64 tools missing' }
+          Write-Host "Visual Studio $vs"
+          rustup toolchain install stable --profile minimal --target $env:TARGET --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust setup failed' }
+          rustc +stable -Vv
+
+      - name: Compile the four release binaries with static CRT
+        working-directory: src
+        run: |
+          cargo +stable build --locked --release --target $env:TARGET -p openlogi-desktop -p openlogi-agent -p openlogi-overlay -p openlogi --bin openlogi-desktop --bin openlogi-agent --bin openlogi-overlay --bin openlogi
+
+      - name: Assemble upstream portable layout and record provenance
+        run: |
+          $release = "src/target/$env:TARGET/release"
+          New-Item -ItemType Directory -Path stage/bin -Force | Out-Null
+          Copy-Item "$release/openlogi-desktop.exe" stage/OpenLogi.exe
+          Copy-Item "$release/openlogi-agent.exe","$release/openlogi-overlay.exe" stage/
+          Copy-Item "$release/openlogi.exe" stage/bin/
+          Copy-Item src/packaging/windows/openlogi-installation.json,src/LICENSE-MIT,src/LICENSE-APACHE stage/
+          Get-Content Start-Dev.cmd | Set-Content stage/Start-Dev.cmd -Encoding ascii
+          $version = (Select-String '^version = "' src/Cargo.toml | Select-Object -First 1).Line
+          @(
+            'Unofficial unsigned OpenLogi portable build (Windows x64)'
+            'https://github.com/AprilNEA/OpenLogi/pull/2230'
+            "Source SHA: $env:SOURCE_SHA"
+            "Builder SHA: $env:GITHUB_SHA"
+            "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            "Target: $env:TARGET"
+            "RUSTFLAGS: $env:RUSTFLAGS"
+            "Cargo.lock SHA256: $((Get-FileHash src/Cargo.lock).Hash)"
+            $version
+            (rustc +stable -V)
+            (cargo +stable -V)
+            'Quit installed OpenLogi first. Run Start-Dev.cmd for the dev profile.'
+          ) | Set-Content stage/BUILD.txt
+          $zip = "OpenLogi-PR2230-$env:SOURCE_SHA-windows-x64.zip"
+          Compress-Archive -Path stage/* -DestinationPath $zip
+          "ZIP=$zip" >> $env:GITHUB_ENV
+
+      - name: Verify ZIP contents, AMD64 executables and CLI startup
+        run: |
+          Expand-Archive -LiteralPath $env:ZIP -DestinationPath check
+          $bins = 'OpenLogi.exe','openlogi-agent.exe','openlogi-overlay.exe','bin/openlogi.exe'
+          foreach ($file in $bins + @('openlogi-installation.json','LICENSE-MIT','LICENSE-APACHE','Start-Dev.cmd','BUILD.txt')) {
+            $hash = (Get-FileHash "check/$file").Hash
+            if ($hash -ne (Get-FileHash "stage/$file").Hash) { throw "Mismatch: $file" }
+            if ($file -in $bins) {
+              $bytes = [IO.File]::ReadAllBytes((Resolve-Path "check/$file").Path)
+              $pe = [BitConverter]::ToInt32($bytes, 60)
+              if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,($pe+4)) -ne 0x8664) {
+                throw "Invalid AMD64 executable: $file"
+              }
+              Write-Host "Verified AMD64 $file $hash"
+            }
+          }
+          $env:OPENLOGI_PROFILE = 'dev'
+          & ./check/bin/openlogi.exe --version
+          if ($LASTEXITCODE) { throw 'CLI startup failed' }
+          $digest = (Get-FileHash $env:ZIP -Algorithm SHA256).Hash
+          Write-Host "SHA256 $digest"
+          "SHA256: $digest" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload the portable ZIP directly
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: ${{ env.ZIP }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 60
